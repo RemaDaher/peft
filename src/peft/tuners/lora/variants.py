@@ -25,7 +25,7 @@ from peft.utils.other import transpose
 
 from .arrow import ArrowLoraLinearLayer
 from .config import PeftConfig
-from .dora import DoraConv1dLayer, DoraConv2dLayer, DoraConv3dLayer, DoraEmbeddingLayer, DoraLinearLayer
+from .dora import DoraConv1dLayer, DoraConv2dLayer, DoraConv3dLayer, DoraEmbeddingLayer, DoraLinearLayer, SplitNormDoraLinearLayer
 from .layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraVariant, _ConvNd
 
 
@@ -136,7 +136,15 @@ class DoraLinearVariant(LoraVariant):
             # first dora layer being added, add lora_magnitude_vector to the list of learnable parameters
             module.adapter_layer_names = module.adapter_layer_names[:] + ("lora_magnitude_vector",)
 
-        dora_layer = DoraLinearLayer(fan_in_fan_out=getattr(module, "fan_in_fan_out", False))
+        use_temporal = kwargs.get("use_temporal_dora", False)
+        temporal_hidden_dim = kwargs.get("temporal_dora_hidden_dim", 32)
+        dora_layer = DoraLinearLayer(
+            fan_in_fan_out=getattr(module, "fan_in_fan_out", False),
+            use_temporal=use_temporal,
+            temporal_hidden_dim=temporal_hidden_dim,
+            in_features=module.in_features if use_temporal else None,
+            out_features=module.out_features if use_temporal else None,
+        )
         lora_A = module.lora_A[adapter_name].weight
         lora_B = module.lora_B[adapter_name].weight
         place_on_cpu = module.ephemeral_gpu_offload and (lora_A.device.type == "cpu" or lora_B.device.type == "cpu")
@@ -162,6 +170,11 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
+            raise RuntimeError(
+                "Cannot merge a temporal-DoRA adapter: the effective magnitude depends on input. "
+                "Disable use_temporal_dora to merge."
+            )
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
 
@@ -183,6 +196,11 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
+        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
+            raise RuntimeError(
+                "Cannot merge a temporal-DoRA adapter: the effective magnitude depends on input. "
+                "Disable use_temporal_dora to merge."
+            )
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
         weight_norm = (
@@ -202,6 +220,8 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
+            raise RuntimeError("Cannot unmerge a temporal-DoRA adapter.")
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
         weight_norm = module._cache_pop(f"{active_adapter}-weight_norm")
@@ -238,6 +258,82 @@ class DoraLinearVariant(LoraVariant):
             base_result=base_result,
         )
         return result
+
+
+class SplitNormDoraLinearVariant(LoraVariant):
+    """LoRA variant for SplitNorm-DoRA with per-column learnable gamma."""
+
+    @staticmethod
+    def init(module: Linear, adapter_name: str, **kwargs: Any) -> None:
+        if not module.lora_magnitude_vector:
+            module.adapter_layer_names = module.adapter_layer_names[:] + ("lora_magnitude_vector",)
+
+        dora_layer = SplitNormDoraLinearLayer(
+            fan_in_fan_out=getattr(module, "fan_in_fan_out", False),
+            in_features=module.in_features,
+            out_features=module.out_features,
+        )
+        lora_A = module.lora_A[adapter_name].weight
+        lora_B = module.lora_B[adapter_name].weight
+        place_on_cpu = module.ephemeral_gpu_offload and (lora_A.device.type == "cpu" or lora_B.device.type == "cpu")
+        if module.ephemeral_gpu_offload:
+            if lora_A.device.type in ["cuda", "xpu"]:
+                lora_B = lora_B.to(lora_A.device)
+            else:
+                if lora_B.device.type not in ["cuda", "xpu"]:
+                    if is_xpu_available():
+                        lora_B = lora_B.to("xpu")
+                    else:
+                        lora_B = lora_B.to("cuda")
+                lora_A = lora_A.to(lora_B.device)
+        scaling = module.scaling[adapter_name]
+        dora_layer.update_layer(
+            base_layer=module.get_base_layer(),
+            lora_A=lora_A,
+            lora_B=lora_B,
+            scaling=scaling,
+            place_on_cpu=place_on_cpu,
+        )
+        module.lora_magnitude_vector[adapter_name] = dora_layer
+
+    @staticmethod
+    def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("Merge is not yet supported for SplitNorm-DoRA.")
+
+    @staticmethod
+    def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
+        raise NotImplementedError("Merge is not yet supported for SplitNorm-DoRA.")
+
+    @staticmethod
+    def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("Unmerge is not yet supported for SplitNorm-DoRA.")
+
+    @staticmethod
+    def forward(
+        module: Linear,
+        active_adapter: str,
+        x: torch.Tensor,
+        result: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        lora_A = module.lora_A[active_adapter]
+        lora_B = module.lora_B[active_adapter]
+        dropout = module.lora_dropout[active_adapter]
+        scaling = module.scaling[active_adapter]
+
+        if not isinstance(dropout, nn.Identity) and module.training:
+            x = dropout(x)
+
+        # SplitNorm computes the FULL output (not a diff), replacing result entirely
+        full_result = module.lora_magnitude_vector[active_adapter](
+            x,
+            lora_A=lora_A,
+            lora_B=lora_B,
+            scaling=scaling,
+            base_layer=module.get_base_layer(),
+            base_result=None,
+        )
+        return full_result
 
 
 class DoraEmbeddingVariant(DoraLinearVariant):

@@ -571,6 +571,37 @@ class LoraConfig(PeftConfig):
             )
         },
     )
+    use_split_norm: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable SplitNorm-DoRA, which adds per-column learnable gamma parameters to DoRA. "
+                "Gamma scales the weight matrix column-wise before direction normalization, controlling "
+                "per-input-feature importance. For fused layers (e.g., QKV where out_features = N * in_features), "
+                "each output chunk gets its own gamma vector, enabling asymmetric feature scaling across chunks. "
+                "Requires use_dora=True."
+            )
+        },
+    )
+    use_temporal_dora: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable Temporal-DoRA: input-conditioned magnitude modulation. The static DoRA magnitude m is "
+                "replaced at forward time by m_t = m * (1 + tanh(f(c_t))), where c_t is a per-sample context vector "
+                "(mean-pool of x over non-batch/non-feature dims) and f is a small two-layer MLP. The output "
+                "projection of f is zero-initialised so m_t = m at step 0, recovering vanilla DoRA. Useful for "
+                "tasks where the optimal direction-magnitude balance varies per input (e.g. video / multi-view "
+                "models such as Monst3r). Requires use_dora=True. Adapters using this option cannot be merged."
+            )
+        },
+    )
+    temporal_dora_hidden_dim: int = field(
+        default=32,
+        metadata={
+            "help": "Hidden dimension of the temporal-DoRA modulation MLP. Only used when use_temporal_dora=True."
+        },
+    )
     alora_invocation_tokens: Optional[list[int]] = field(
         default=None,
         metadata={
@@ -713,6 +744,16 @@ class LoraConfig(PeftConfig):
 
         if self.use_dora and self.megatron_config:
             raise ValueError("DoRA does not support megatron_core, please set `use_dora=False`.")
+
+        if self.use_split_norm and not self.use_dora:
+            raise ValueError("`use_split_norm=True` requires `use_dora=True`.")
+
+        if self.use_temporal_dora and not self.use_dora:
+            raise ValueError("`use_temporal_dora=True` requires `use_dora=True`.")
+        if self.use_temporal_dora and self.use_split_norm:
+            raise ValueError(
+                "`use_temporal_dora` and `use_split_norm` cannot be enabled together (separate DoRA variants)."
+            )
 
         # handle init_lora_weights and loftq_config
         if self.init_lora_weights == "loftq":

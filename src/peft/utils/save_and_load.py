@@ -123,10 +123,15 @@ def get_peft_model_state_dict(
             # ModuleDict with a DoraLayer instance. The old parameter is now the "weight" attribute of that layer. Since
             # we want the state_dict format not to change, we remove the "weight" part.
             new_dora_suffix = f"lora_magnitude_vector.{adapter_name}.weight"
+            # For nested params inside the DoRA layer (e.g., SplitNorm gammas), strip
+            # the adapter name so that remove_adapter_name + _insert_adapter_name round-trips correctly.
+            dora_nested_prefix = f"lora_magnitude_vector.{adapter_name}."
 
             def renamed_dora_weights(k):
                 if k.endswith(new_dora_suffix):
                     k = k[:-7]  # remove ".weight"
+                elif dora_nested_prefix in k:
+                    k = k.replace(dora_nested_prefix, "lora_magnitude_vector.", 1)
                 return k
 
             to_return = {renamed_dora_weights(k): v for k, v in to_return.items()}

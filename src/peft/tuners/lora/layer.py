@@ -150,6 +150,9 @@ class LoraLayer(BaseTunerLayer):
         init_lora_weights,
         use_rslora,
         use_dora: bool = False,
+        use_split_norm: bool = False,
+        use_temporal_dora: bool = False,
+        temporal_dora_hidden_dim: int = 32,
         use_alora: bool = False,
         use_qalora: bool = False,
         lora_bias: bool = False,
@@ -175,6 +178,7 @@ class LoraLayer(BaseTunerLayer):
 
         lora_variant = self.resolve_lora_variant(
             use_dora=use_dora,
+            use_split_norm=use_split_norm,
             use_alora=use_alora,
             use_qalora=use_qalora,
             qalora_group_size=qalora_group_size,
@@ -610,6 +614,9 @@ class Linear(nn.Module, LoraLayer):
         init_lora_weights: Union[bool, str] = True,
         use_rslora: bool = False,
         use_dora: bool = False,
+        use_split_norm: bool = False,
+        use_temporal_dora: bool = False,
+        temporal_dora_hidden_dim: int = 32,
         use_alora: bool = False,
         arrow_config: ArrowConfig = None,
         lora_bias: bool = False,
@@ -628,6 +635,9 @@ class Linear(nn.Module, LoraLayer):
             init_lora_weights=init_lora_weights,
             use_rslora=use_rslora,
             use_dora=use_dora,
+            use_split_norm=use_split_norm,
+            use_temporal_dora=use_temporal_dora,
+            temporal_dora_hidden_dim=temporal_dora_hidden_dim,
             use_alora=use_alora,
             lora_bias=lora_bias,
             arrow_config=arrow_config,
@@ -635,7 +645,7 @@ class Linear(nn.Module, LoraLayer):
         self.is_target_conv_1d_layer = is_target_conv_1d_layer
 
     def resolve_lora_variant(
-        self, *, arrow_config: ArrowConfig, use_dora: bool, use_alora: bool, **kwargs
+        self, *, arrow_config: ArrowConfig, use_dora: bool, use_split_norm: bool = False, use_alora: bool, **kwargs
     ) -> Optional[LoraVariant]:
         if arrow_config is not None:
             from .variants import ArrowLinearVariant
@@ -645,10 +655,12 @@ class Linear(nn.Module, LoraLayer):
         if not use_dora and not use_alora:
             return None
 
-        from .variants import ALoraLinearVariant, DoraLinearVariant
+        from .variants import ALoraLinearVariant, DoraLinearVariant, SplitNormDoraLinearVariant
 
         if use_alora:
             return ALoraLinearVariant()
+        elif use_split_norm:
+            return SplitNormDoraLinearVariant()
         else:
             return DoraLinearVariant()
 
