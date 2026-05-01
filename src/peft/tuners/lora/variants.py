@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import collections
+import re
 import warnings
 from typing import Any, Optional
 
@@ -138,12 +139,46 @@ class DoraLinearVariant(LoraVariant):
 
         use_temporal = kwargs.get("use_temporal_dora", False)
         temporal_hidden_dim = kwargs.get("temporal_dora_hidden_dim", 32)
+        # Cross-view fires only at layers whose name matches the configured pattern
+        # (default: encoder blocks). For other layers, the gate stays self-context.
+        use_cross_view_dora = kwargs.get("use_cross_view_dora", False)
+        cross_view_dora_pattern = kwargs.get("cross_view_dora_pattern", "enc_blocks")
+        current_key = kwargs.get("current_key", "") or ""
+        layer_uses_cross_view = bool(
+            use_temporal
+            and use_cross_view_dora
+            and cross_view_dora_pattern
+            and re.search(cross_view_dora_pattern, current_key)
+        )
+        # Bottleneck mixer is independent from the magnitude gate; same pattern logic.
+        # `use_bottleneck_mixer_dora` enables the self-only mixer (V3); the cross-view
+        # flag (V4) layers partner-context on top.
+        use_bottleneck_mixer_dora = kwargs.get("use_bottleneck_mixer_dora", False)
+        bottleneck_mixer_pattern = kwargs.get("bottleneck_mixer_pattern", "enc_blocks")
+        bottleneck_mixer_hidden_dim = kwargs.get("bottleneck_mixer_hidden_dim", 32)
+        use_bottleneck_mixer_cross_view = kwargs.get("use_bottleneck_mixer_cross_view", False)
+        layer_uses_bottleneck_mixer = bool(
+            use_bottleneck_mixer_dora
+            and bottleneck_mixer_pattern
+            and re.search(bottleneck_mixer_pattern, current_key)
+        )
+        # Cross-view mixer only fires where the (self) mixer fires.
+        layer_uses_bottleneck_mixer_cross_view = bool(
+            layer_uses_bottleneck_mixer and use_bottleneck_mixer_cross_view
+        )
+        # Rank is the output dim of lora_A
+        rank = module.lora_A[adapter_name].weight.shape[0]
         dora_layer = DoraLinearLayer(
             fan_in_fan_out=getattr(module, "fan_in_fan_out", False),
             use_temporal=use_temporal,
             temporal_hidden_dim=temporal_hidden_dim,
             in_features=module.in_features if use_temporal else None,
             out_features=module.out_features if use_temporal else None,
+            use_cross_view=layer_uses_cross_view,
+            use_bottleneck_mixer=layer_uses_bottleneck_mixer,
+            bottleneck_mixer_hidden_dim=bottleneck_mixer_hidden_dim,
+            use_bottleneck_mixer_cross_view=layer_uses_bottleneck_mixer_cross_view,
+            rank=rank if layer_uses_bottleneck_mixer else None,
         )
         lora_A = module.lora_A[adapter_name].weight
         lora_B = module.lora_B[adapter_name].weight
@@ -170,10 +205,11 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def merge_safe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
-        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
+        _ml = module.lora_magnitude_vector[active_adapter]
+        if getattr(_ml, "use_temporal", False) or getattr(_ml, "use_bottleneck_mixer", False):
             raise RuntimeError(
-                "Cannot merge a temporal-DoRA adapter: the effective magnitude depends on input. "
-                "Disable use_temporal_dora to merge."
+                "Cannot merge an input-conditioned DoRA adapter (temporal gate or bottleneck mixer): "
+                "the effective weight depends on input. Disable those flags to merge."
             )
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
@@ -196,10 +232,11 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def merge_unsafe(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> None:
-        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
+        _ml = module.lora_magnitude_vector[active_adapter]
+        if getattr(_ml, "use_temporal", False) or getattr(_ml, "use_bottleneck_mixer", False):
             raise RuntimeError(
-                "Cannot merge a temporal-DoRA adapter: the effective magnitude depends on input. "
-                "Disable use_temporal_dora to merge."
+                "Cannot merge an input-conditioned DoRA adapter (temporal gate or bottleneck mixer): "
+                "the effective weight depends on input. Disable those flags to merge."
             )
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
@@ -220,8 +257,9 @@ class DoraLinearVariant(LoraVariant):
 
     @staticmethod
     def unmerge(module: Linear, active_adapter: str, orig_weight: torch.Tensor) -> torch.Tensor:
-        if getattr(module.lora_magnitude_vector[active_adapter], "use_temporal", False):
-            raise RuntimeError("Cannot unmerge a temporal-DoRA adapter.")
+        _ml = module.lora_magnitude_vector[active_adapter]
+        if getattr(_ml, "use_temporal", False) or getattr(_ml, "use_bottleneck_mixer", False):
+            raise RuntimeError("Cannot unmerge an input-conditioned DoRA adapter.")
         orig_dtype = orig_weight.dtype
         delta_weight = module.get_delta_weight(active_adapter)
         weight_norm = module._cache_pop(f"{active_adapter}-weight_norm")

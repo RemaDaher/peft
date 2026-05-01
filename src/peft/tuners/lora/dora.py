@@ -30,19 +30,44 @@ class DoraLinearLayer(nn.Module):
         temporal_hidden_dim: int = 32,
         in_features: int = None,
         out_features: int = None,
+        use_cross_view: bool = False,
+        use_bottleneck_mixer: bool = False,
+        bottleneck_mixer_hidden_dim: int = 32,
+        use_bottleneck_mixer_cross_view: bool = False,
+        rank: int = None,
     ):
         super().__init__()
         self.fan_in_fan_out = fan_in_fan_out
         self.use_temporal = use_temporal
+        # Cross-view (magnitude gate) is only meaningful on top of the temporal gate.
+        self.use_cross_view = bool(use_cross_view and use_temporal)
+        # Bottleneck mixer modifies the rank-r LoRA path direction. Independent from
+        # the magnitude gate. Cross-view variant feeds explicit geometric features
+        # (per-token feature disparity and cosine similarity vs. partner view)
+        # instead of raw partner concat, so the MLP gets correspondence signal directly.
+        self.use_bottleneck_mixer = bool(use_bottleneck_mixer)
+        self.use_bottleneck_mixer_cross_view = bool(
+            use_bottleneck_mixer_cross_view and self.use_bottleneck_mixer
+        )
         if use_temporal:
             if in_features is None or out_features is None:
                 raise ValueError("Temporal DoRA requires in_features and out_features.")
-            self.temporal_fc1 = nn.Linear(in_features, temporal_hidden_dim)
+            gate_in = (2 * in_features) if self.use_cross_view else in_features
+            self.temporal_fc1 = nn.Linear(gate_in, temporal_hidden_dim)
             self.temporal_fc2 = nn.Linear(temporal_hidden_dim, out_features)
             # Zero-init the output projection so f(c_t) ≈ 0 at step 0,
             # i.e. m_t = m * (1 + 0) = m, reducing to vanilla DoRA.
             nn.init.zeros_(self.temporal_fc2.weight)
             nn.init.zeros_(self.temporal_fc2.bias)
+        if self.use_bottleneck_mixer:
+            if rank is None or rank <= 0:
+                raise ValueError("Bottleneck mixer requires `rank` > 0.")
+            mixer_in = (2 * rank) if self.use_bottleneck_mixer_cross_view else rank
+            self.mixer_fc1 = nn.Linear(mixer_in, bottleneck_mixer_hidden_dim)
+            self.mixer_fc2 = nn.Linear(bottleneck_mixer_hidden_dim, rank)
+            # Zero-init fc2 so the residual delta is 0 at step 0; reduces to vanilla DoRA.
+            nn.init.zeros_(self.mixer_fc2.weight)
+            nn.init.zeros_(self.mixer_fc2.bias)
 
     def _compute_temporal_gate(self, x: torch.Tensor) -> torch.Tensor:
         # Pool over all dims between batch (0) and feature (-1).
@@ -52,6 +77,20 @@ class DoraLinearLayer(nn.Module):
         else:
             c = x
         c = c.to(self.temporal_fc1.weight.dtype)
+        if self.use_cross_view:
+            # Stacked-batch encoder convention from CroCo/DUSt3R: the input passed
+            # to a per-image encoder layer is torch.cat((view1, view2), dim=0). So
+            # rows [:half] are view1, rows [half:] are view2 of the SAME pair index.
+            # Partner-of-row-i is row (i + half) mod B. Equivalent to swapping halves.
+            B = c.shape[0]
+            if B % 2 == 0 and B >= 2:
+                half = B // 2
+                c_partner = torch.cat([c[half:], c[:half]], dim=0)
+            else:
+                # Non-paired batch (e.g. odd-size or single-view eval): partner = self,
+                # so concat is just (c, c). Gate degrades to self-context, no breakage.
+                c_partner = c
+            c = torch.cat([c, c_partner], dim=-1)
         h = F.gelu(self.temporal_fc1(c))
         gate = torch.tanh(self.temporal_fc2(h))  # [B, out_features], bounded in (-1, 1)
         return gate
@@ -125,7 +164,30 @@ class DoraLinearLayer(nn.Module):
             gate = gate.view(gate.shape[0], *([1] * mid_dims), gate.shape[-1])
             mag_norm_scale = mag_norm_scale * (1.0 + gate)
 
-        lora_result = lora_B(lora_A(x))
+        if self.use_bottleneck_mixer:
+            # Bottleneck mixer: MLP over rank-r LoRA activations, with optional
+            # partner-view concatenation (cross-view variant). Adds a residual delta
+            # to z = lora_A(x) before lora_B. fc2 is zero-init so step-0 == vanilla DoRA.
+            z = lora_A(x)  # [B, ..., r]
+            if self.use_bottleneck_mixer_cross_view:
+                # Stacked-batch convention: rows [:half] = view1, [half:] = view2.
+                B2 = z.shape[0]
+                if B2 % 2 == 0 and B2 >= 2:
+                    half = B2 // 2
+                    z_partner = torch.cat([z[half:], z[:half]], dim=0)
+                else:
+                    # Non-paired batch (e.g. odd-size or eval). Partner = self;
+                    # the MLP still runs (consistent dim) and degrades to self-input.
+                    z_partner = z
+                zc = torch.cat([z, z_partner], dim=-1).to(self.mixer_fc1.weight.dtype)
+            else:
+                zc = z.to(self.mixer_fc1.weight.dtype)
+            h = F.gelu(self.mixer_fc1(zc))
+            delta = self.mixer_fc2(h).to(z.dtype)
+            z = z + delta
+            lora_result = lora_B(z)
+        else:
+            lora_result = lora_B(lora_A(x))
 
         bias = None
         if base_result is not None:

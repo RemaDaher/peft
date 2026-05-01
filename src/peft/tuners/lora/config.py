@@ -602,6 +602,67 @@ class LoraConfig(PeftConfig):
             "help": "Hidden dimension of the temporal-DoRA modulation MLP. Only used when use_temporal_dora=True."
         },
     )
+    use_cross_view_dora: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "On top of Temporal-DoRA, feed the gate a CROSS-VIEW context: at layers whose name matches "
+                "`cross_view_dora_pattern`, the gate input becomes concat(self_mean, partner_mean) where the "
+                "partner half is recovered from x via the stacked-batch convention used by CroCo/DUSt3R-style "
+                "encoders (`x = cat(view1, view2, dim=0)`). Layers that don't match the pattern keep the "
+                "self-context gate. Requires use_temporal_dora=True. Adapter merging is still disallowed."
+            )
+        },
+    )
+    cross_view_dora_pattern: str = field(
+        default="enc_blocks",
+        metadata={
+            "help": (
+                "Regex matched against the layer's dotted module key to decide whether cross-view applies. "
+                "Default 'enc_blocks' targets only encoder blocks, where the stacked-batch convention holds. "
+                "Set to '.*' to apply everywhere (not recommended; decoder layers don't have the partner in x)."
+            )
+        },
+    )
+    use_bottleneck_mixer_dora: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable bottleneck-mixer DoRA: a small two-layer MLP applied inside the rank-r LoRA bottleneck. "
+                "z = lora_A(x) -> z + MLP(z) -> lora_B(...). The output projection of the MLP is zero-initialised "
+                "so step-0 forward equals vanilla DoRA. This is direction conditioning (modifies the BA product), "
+                "orthogonal to the magnitude gate from `use_temporal_dora`. Requires use_dora=True. Adapters "
+                "using this option cannot be merged. Pattern-gated by `bottleneck_mixer_pattern`."
+            )
+        },
+    )
+    bottleneck_mixer_hidden_dim: int = field(
+        default=32,
+        metadata={
+            "help": "Hidden dimension of the bottleneck-mixer MLP. Only used when use_bottleneck_mixer_dora=True."
+        },
+    )
+    bottleneck_mixer_pattern: str = field(
+        default="enc_blocks",
+        metadata={
+            "help": (
+                "Regex matched against the layer's dotted module key to decide whether the bottleneck mixer "
+                "applies. Default 'enc_blocks' targets encoder blocks (where the stacked-batch convention holds, "
+                "needed by the cross-view variant). Set to '.*' to apply everywhere."
+            )
+        },
+    )
+    use_bottleneck_mixer_cross_view: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "On top of the bottleneck mixer, feed the MLP partner-view rank features as well: input becomes "
+                "concat(z_self, z_partner) where the partner half is recovered via the stacked-batch convention "
+                "(`x = cat(view1, view2, dim=0)`). Requires `use_bottleneck_mixer_dora=True`. Useful for V4 in "
+                "the ablation: direction-mixing across views. Adapter merging is still disallowed."
+            )
+        },
+    )
     alora_invocation_tokens: Optional[list[int]] = field(
         default=None,
         metadata={
@@ -753,6 +814,18 @@ class LoraConfig(PeftConfig):
         if self.use_temporal_dora and self.use_split_norm:
             raise ValueError(
                 "`use_temporal_dora` and `use_split_norm` cannot be enabled together (separate DoRA variants)."
+            )
+        if self.use_cross_view_dora and not self.use_temporal_dora:
+            raise ValueError("`use_cross_view_dora=True` requires `use_temporal_dora=True`.")
+        if self.use_bottleneck_mixer_dora and not self.use_dora:
+            raise ValueError("`use_bottleneck_mixer_dora=True` requires `use_dora=True`.")
+        if self.use_bottleneck_mixer_dora and self.use_split_norm:
+            raise ValueError(
+                "`use_bottleneck_mixer_dora` and `use_split_norm` cannot be enabled together (separate DoRA variants)."
+            )
+        if self.use_bottleneck_mixer_cross_view and not self.use_bottleneck_mixer_dora:
+            raise ValueError(
+                "`use_bottleneck_mixer_cross_view=True` requires `use_bottleneck_mixer_dora=True`."
             )
 
         # handle init_lora_weights and loftq_config
