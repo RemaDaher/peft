@@ -62,7 +62,8 @@ class DoraLinearLayer(nn.Module):
         if self.use_bottleneck_mixer:
             if rank is None or rank <= 0:
                 raise ValueError("Bottleneck mixer requires `rank` > 0.")
-            mixer_in = (2 * rank) if self.use_bottleneck_mixer_cross_view else rank
+            # Cross-view input is [z_self, z_self - z_partner, cos_sim] = 2r + 1.
+            mixer_in = (2 * rank + 1) if self.use_bottleneck_mixer_cross_view else rank
             self.mixer_fc1 = nn.Linear(mixer_in, bottleneck_mixer_hidden_dim)
             self.mixer_fc2 = nn.Linear(bottleneck_mixer_hidden_dim, rank)
             # Zero-init fc2 so the residual delta is 0 at step 0; reduces to vanilla DoRA.
@@ -165,9 +166,10 @@ class DoraLinearLayer(nn.Module):
             mag_norm_scale = mag_norm_scale * (1.0 + gate)
 
         if self.use_bottleneck_mixer:
-            # Bottleneck mixer: MLP over rank-r LoRA activations, with optional
-            # partner-view concatenation (cross-view variant). Adds a residual delta
+            # Bottleneck mixer: MLP over rank-r LoRA activations. Adds a residual delta
             # to z = lora_A(x) before lora_B. fc2 is zero-init so step-0 == vanilla DoRA.
+            # Cross-view variant feeds explicit geometric features per token instead of
+            # raw partner concat: disparity (z_self - z_partner) and cosine similarity.
             z = lora_A(x)  # [B, ..., r]
             if self.use_bottleneck_mixer_cross_view:
                 # Stacked-batch convention: rows [:half] = view1, [half:] = view2.
@@ -176,10 +178,19 @@ class DoraLinearLayer(nn.Module):
                     half = B2 // 2
                     z_partner = torch.cat([z[half:], z[:half]], dim=0)
                 else:
-                    # Non-paired batch (e.g. odd-size or eval). Partner = self;
-                    # the MLP still runs (consistent dim) and degrades to self-input.
+                    # Non-paired batch (e.g. odd-size or eval). Partner = self,
+                    # so disparity collapses to 0 and similarity to ~1: the MLP
+                    # sees constant geometric features and degrades to self-only.
                     z_partner = z
-                zc = torch.cat([z, z_partner], dim=-1).to(self.mixer_fc1.weight.dtype)
+                # Explicit geometric features at the rank-r LoRA bottleneck:
+                #   diff = z_self - z_partner   per-token feature disparity vector
+                #   sim  = cos(z_self, z_partner) per-token view-consistency scalar
+                # Disparity hands the MLP "what differs across views"; similarity
+                # is a bounded alignment channel it cannot recover from concat.
+                # Keep z_self alongside so the raw activation is still available.
+                diff = z - z_partner
+                sim = F.cosine_similarity(z, z_partner, dim=-1, eps=1e-6).unsqueeze(-1)
+                zc = torch.cat([z, diff, sim], dim=-1).to(self.mixer_fc1.weight.dtype)
             else:
                 zc = z.to(self.mixer_fc1.weight.dtype)
             h = F.gelu(self.mixer_fc1(zc))
